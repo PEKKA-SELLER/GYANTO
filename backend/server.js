@@ -26,6 +26,13 @@ connectDB().then(async () => {
 })
 
 const app = express();
+app.disable('x-powered-by');
+app.set('query parser', 'simple');
+app.use((req, res, next) => {
+  res.set('X-Content-Type-Options', 'nosniff');
+  if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
+  next();
+});
 
 // ─── Middleware ────────────────────────────────────────────────────────────────
 app.use(
@@ -63,7 +70,7 @@ app.use((err, req, res, next) => {
   console.error('Global error:', err);
   res.status(err.status || 500).json({
     success: false,
-    message: err.message || 'Internal Server Error',
+    message: 'Request could not be processed.',
   });
 });
 

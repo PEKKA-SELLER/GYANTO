@@ -5,7 +5,7 @@ const { uploadToCloudinary } = require('../middleware/uploadMiddleware');
 // @access  Public
 const getAllProducts = async (req, res) => {
   try {
-    const products = await Product.find().select('-pdfFile').sort('-createdAt');
+    const products = await Product.find().select('-pdfFile -createdBy').sort('-createdAt').lean();
     res.status(200).json({ success: true, products });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Server error.' });
@@ -37,11 +37,18 @@ const createProduct = async (req, res) => {
       return res.status(400).json({ success: false, message: 'PDF file is required.' });
     }
 
-    // Upload PDF to Cloudinary as image to bypass raw PDF delivery restrictions
+    const amount = Number(price);
+    if (!Number.isFinite(amount) || amount < 0 || Math.round(amount * 100) / 100 !== amount ||
+        !req.files.pdfFile[0].buffer.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
+      return res.status(400).json({ success: false, message: 'Check the PDF and price.' });
+    }
+
+    // Only the server receives the signed delivery URL.
     const pdfResult = await uploadToCloudinary(req.files.pdfFile[0].buffer, {
       folder: 'helpdost/pdfs',
       resource_type: 'image',
-      public_id: `pdf-${Date.now()}`,
+      type: 'authenticated',
+      public_id: require('crypto').randomUUID(),
     });
 
     // Upload cover image to Cloudinary (if provided)
@@ -60,11 +67,14 @@ const createProduct = async (req, res) => {
       price: Number(price),
       isFree: isFree === 'true' || Number(price) === 0,
       coverImage: coverUrl,
-      pdfFile: pdfResult.secure_url,
+      pdfFile: require('../config/cloudinary').url(pdfResult.public_id, {
+        type: 'authenticated', format: 'pdf', secure: true, sign_url: true, version: pdfResult.version,
+      }),
       createdBy: req.user._id,
     });
 
-    res.status(201).json({ success: true, product });
+    const { pdfFile, ...summary } = product.toObject();
+    res.status(201).json({ success: true, product: summary });
   } catch (error) {
     console.error('Create product error:', error);
     res.status(500).json({ success: false, message: 'Server error.' });
@@ -87,7 +97,7 @@ const deleteProduct = async (req, res) => {
 // @access  Admin
 const getAllProductsAdmin = async (req, res) => {
   try {
-    const products = await Product.find().sort('-createdAt');
+    const products = await Product.find().select("-pdfFile").sort('-createdAt');
     res.status(200).json({ success: true, products });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Server error.' });

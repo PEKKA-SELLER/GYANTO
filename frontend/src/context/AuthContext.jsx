@@ -16,7 +16,8 @@ export const AuthProvider = ({ children }) => {
 
   // Rehydrate session on mount
   useEffect(() => {
-    const token = localStorage.getItem('helpdost_token')
+    let token
+    try { token = localStorage.getItem('helpdost_token') } catch {}
     if (!token) {
       setLoading(false)
       return

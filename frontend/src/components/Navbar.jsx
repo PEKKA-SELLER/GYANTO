@@ -60,12 +60,12 @@ const Navbar = () => {
                   Logout
                 </button>
               </div>
-            ) : null}
+            ) : <Link to="/?show=My+PDFs" className="text-brand-200 text-sm">My PDFs</Link>}
           </div>
 
           {/* Mobile hamburger */}
           <button
-            className="md:hidden text-white/70 hover:text-white"
+            aria-label="Toggle navigation" aria-expanded={menuOpen} className="md:hidden text-white/70 hover:text-white"
             onClick={() => setMenuOpen(!menuOpen)}
           >
             {menuOpen ? (

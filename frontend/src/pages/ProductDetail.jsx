@@ -6,15 +6,7 @@ import toast from 'react-hot-toast'
 import { useAuth } from '../context/AuthContext'
 import GuestCheckoutModal from '../components/GuestCheckoutModal'
 
-const loadRazorpay = () =>
-  new Promise((resolve) => {
-    if (window.Razorpay) return resolve(true)
-    const script = document.createElement('script')
-    script.src = 'https://checkout.razorpay.com/v1/checkout.js'
-    script.onload = () => resolve(true)
-    script.onerror = () => resolve(false)
-    document.body.appendChild(script)
-  })
+import { checkout, guestToken, pendingPayment } from '../api/checkout'
 
 const ProductDetail = () => {
   const { id } = useParams()
@@ -33,129 +25,55 @@ const ProductDetail = () => {
     }
     return null
   })
-  const [downloadToken, setDownloadToken] = useState(() => localStorage.getItem(`dl_token_${id}`) || null)
-  const [purchased, setPurchased] = useState(() => !!localStorage.getItem(`dl_token_${id}`))
-  const [loading, setLoading] = useState(() => {
-    try {
-      const cached = localStorage.getItem('cached_products')
-      if (cached) {
-        const list = JSON.parse(cached)
-        return !list.some((p) => p._id === id)
-      }
-    } catch {
-      return true
-    }
-    return true
-  })
+  const [downloadToken, setDownloadToken] = useState(() => guestToken(id))
+  const [owned, setOwned] = useState(false)
+  const [loading, setLoading] = useState(!product)
+  const [error, setError] = useState(false)
+  const [attempt, setAttempt] = useState(0)
   const [purchasing, setPurchasing] = useState(false)
   const [downloading, setDownloading] = useState(false)
   const [showModal, setShowModal] = useState(false)
-
-  // Sync purchased with downloadToken
-  useEffect(() => {
-    if (downloadToken) setPurchased(true)
-  }, [downloadToken])
+  const purchased = owned || downloadToken || product?.isFree || product?.price === 0
 
   useEffect(() => {
-    const fetchData = async () => {
-      try {
-        const res = await api.get(`/products/${id}`)
-        setProduct(res.data.product)
-
-        if (user) {
-          const checkRes = await api.get(`/download/purchases/check/${id}`)
-          setPurchased(checkRes.data.purchased)
-        }
-      } catch {
-        toast.error('Product not found.')
-        navigate('/')
-      } finally {
-        setLoading(false)
-      }
-    }
-    fetchData()
-  }, [id, user, navigate])
+    let active = true
+    setError(false)
+    setOwned(false)
+    setLoading(!product)
+    const tasks = [api.get('/products/' + id, { timeout: 55000 })]
+    if (user) tasks.push(api.get('/download/purchases/check/' + id, { timeout: 55000 }))
+    Promise.all(tasks).then(([details, access]) => {
+      if (!active) return
+      setProduct(details.data.product)
+      setOwned(!!access?.data.purchased)
+    }).catch(() => { if (active) setError(true) })
+      .finally(() => { if (active) setLoading(false) })
+    return () => { active = false }
+  }, [id, user, attempt])
 
   const handleBuy = () => {
-    if (user) {
-      processBuy({ guestName: user.name, guestEmail: user.email })
-    } else {
-      setShowModal(true)
-    }
+    if (!user && !pendingPayment(id)) return setShowModal(true)
+    processBuy({ guestName: user?.name, guestEmail: user?.email })
   }
 
-  const processBuy = async ({ guestName, guestEmail }) => {
+  const processBuy = async buyer => {
     setShowModal(false)
     setPurchasing(true)
-    try {
-      const res = await api.post('/payment/create-order', {
-        productId: id,
-        guestName,
-        guestEmail,
-      })
-      if (res.data.free) {
-        const token = res.data.downloadToken
-        localStorage.setItem(`dl_token_${id}`, token)
-        setDownloadToken(token)
-        setPurchased(true)
-        return toast.success('Free product unlocked!')
-      }
-
-      const loaded = await loadRazorpay()
-      if (!loaded) return toast.error('Failed to load Razorpay.')
-
-      const options = {
-        key: res.data.keyId,
-        amount: res.data.amount,
-        currency: res.data.currency,
-        name: 'HelpDost',
-        description: product.title,
-        order_id: res.data.orderId,
-        handler: async (response) => {
-          try {
-            const verifyRes = await api.post('/payment/verify', {
-              ...response,
-              productId: id,
-              guestName,
-              guestEmail,
-            })
-            const token = verifyRes.data.downloadToken
-            localStorage.setItem(`dl_token_${id}`, token)
-            setDownloadToken(token)
-            setPurchased(true)
-            toast.success('Payment successful! 🎉')
-          } catch {
-            toast.error('Payment verification failed.')
-          }
-        },
-        prefill: { name: guestName, email: guestEmail },
-        theme: { color: '#6470f3' },
-      }
-      new window.Razorpay(options).open()
-    } catch (err) {
-      toast.error(err.response?.data?.message || 'Payment failed.')
-    } finally {
-      setPurchasing(false)
-    }
+    const token = await checkout(product, buyer, user)
+    if (token) setDownloadToken(token)
+    setPurchasing(false)
   }
 
   const handleDownload = async () => {
     setDownloading(true)
     try {
-      const dlPath = downloadToken
-        ? `/download/${id}?token=${downloadToken}`
-        : `/download/${id}`
-      
-      const res = await api.get(dlPath, { responseType: 'blob' })
-      
-      // If server returned JSON error disguised as blob
-      if (res.data.type === 'application/json') {
-        const text = await res.data.text()
-        const json = JSON.parse(text)
-        throw new Error(json.message || 'Download failed')
-      }
+      const res = await api.get('/download/' + id, {
+        responseType: 'blob',
+        headers: downloadToken ? { 'X-Download-Token': downloadToken } : {},
+      })
 
-      const blobUrl = window.URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }))
+      if (await res.data.slice(0, 5).text() !== '%PDF-') throw new Error('Invalid PDF')
+      const blobUrl = window.URL.createObjectURL(res.data)
       const a = document.createElement('a')
       a.href = blobUrl
       a.download = `${product.title || 'ebook'}.pdf`
@@ -164,17 +82,25 @@ const ProductDetail = () => {
       document.body.removeChild(a)
       setTimeout(() => window.URL.revokeObjectURL(blobUrl), 10000)
       
-      toast.success('PDF download ho rahi hai! 📄')
+      toast.success('Download started.')
     } catch (err) {
-      console.error('Download error:', err)
-      toast.error(err.message || 'Download failed. Please try again.')
+      if (err.response?.status === 403 && downloadToken) {
+        localStorage.removeItem('dl_token_' + id)
+        setDownloadToken(null)
+        toast.error('Access could not be confirmed. Keep your payment ID and contact the seller.')
+      } else toast.error('Download failed. Please retry.')
     } finally {
       setDownloading(false)
     }
   }
 
   if (loading) return <ProductDetailSkeleton />
-  if (!product) return null
+  if (error || !product) return (
+    <div className="text-center py-16">
+      <p role="alert">Could not load this PDF.</p>
+      <button className="btn-secondary mt-4" onClick={() => setAttempt(n => n + 1)}>Retry</button>
+    </div>
+  )
 
   return (
     <>
@@ -187,7 +113,7 @@ const ProductDetail = () => {
     )}
     <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-12 animate-fade-in">
       <button
-        onClick={() => navigate(-1)}
+        onClick={() => navigate('/')}
         className="flex items-center gap-2 text-white/50 hover:text-white transition-colors mb-8 group"
       >
         <svg className="w-5 h-5 group-hover:-translate-x-1 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -199,9 +125,9 @@ const ProductDetail = () => {
       <div className="grid lg:grid-cols-5 gap-8">
         {/* Cover */}
         <div className="lg:col-span-2">
-          <div className="glass-card overflow-hidden rounded-2xl aspect-[3/4] flex items-center justify-center bg-dark-700">
+          <div className="glass-card overflow-hidden rounded-2xl h-48 lg:h-auto lg:aspect-[3/4] flex items-center justify-center bg-dark-700">
             {product.coverImage ? (
-              <img src={product.coverImage} alt={product.title} className="w-full h-full object-cover" />
+              <img src={product.coverImage} alt={product.title} className="w-full h-full object-contain" />
             ) : (
               <div className="flex flex-col items-center gap-3 text-white/20">
                 <svg className="w-24 h-24" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -220,11 +146,11 @@ const ProductDetail = () => {
               {product.isFree || product.price === 0 ? (
                 <span className="badge-free">FREE</span>
               ) : (
-                <span className="badge-paid">PAID</span>
+                <span className="badge-paid">PDF</span>
               )}
             </div>
             <h1 className="text-3xl sm:text-4xl font-bold text-white mb-4">{product.title}</h1>
-            <p className="text-white/60 text-base leading-relaxed">{product.description}</p>
+            <p className="whitespace-pre-line text-white/75 text-base leading-relaxed">{product.description}</p>
           </div>
 
           {/* Price box */}
@@ -274,7 +200,7 @@ const ProductDetail = () => {
           ) : (
             <button
               onClick={handleBuy}
-              disabled={purchasing}
+              disabled={purchasing || loading}
               className="btn-primary w-full text-base py-4"
             >
               {purchasing ? (
@@ -288,25 +214,16 @@ const ProductDetail = () => {
               ) : product.isFree || product.price === 0 ? (
                 'Get for Free'
               ) : (
-                `Buy for ₹${product.price}`
+                pendingPayment(id) ? 'Retry verification' : `Buy PDF for ₹${product.price}`
               )}
             </button>
           )}
 
-          {/* Features */}
-          <div className="grid grid-cols-2 gap-3">
-            {[
-              { icon: '📄', text: 'PDF Format' },
-              { icon: '♾️', text: 'Lifetime Access' },
-              { icon: '📱', text: 'Mobile Friendly' },
-              { icon: '🔒', text: 'Secure Purchase' },
-            ].map((f) => (
-              <div key={f.text} className="flex items-center gap-2 text-white/50 text-sm">
-                <span>{f.icon}</span>
-                <span>{f.text}</span>
-              </div>
-            ))}
-          </div>
+          <p className="text-white/70 text-sm leading-relaxed">
+            {purchased ? 'Save the PDF to your device for offline access.' :
+              pendingPayment(id) ? 'Payment ID ' + JSON.parse(pendingPayment(id)).razorpay_payment_id + '. Retry verification without paying again.' :
+              'Pay once via Razorpay. Download your PDF here after payment confirmation.'}
+          </p>
         </div>
       </div>
     </div>

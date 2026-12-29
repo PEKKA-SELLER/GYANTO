@@ -35,7 +35,7 @@ const signup = async (req, res) => {
   try {
     const { name, email, password } = req.body;
 
-    if (!name || !email || !password) {
+    if (typeof name !== 'string' || !name.trim() || typeof email !== 'string' || !email.trim() || typeof password !== 'string' || !password) {
       return res
         .status(400)
         .json({ success: false, message: 'All fields are required.' });
@@ -64,7 +64,7 @@ const login = async (req, res) => {
   try {
     const { email, password } = req.body;
 
-    if (!email || !password) {
+    if (typeof email !== 'string' || !email.trim() || typeof password !== 'string' || !password) {
       return res
         .status(400)
         .json({ success: false, message: 'Email and password are required.' });

@@ -1,242 +1,113 @@
 import { useEffect, useState } from 'react'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import api from '../api/axios'
+import { checkout, guestToken, pendingPayment } from '../api/checkout'
+import { useAuth } from '../context/AuthContext'
 import ProductCard from '../components/ProductCard'
 import { ProductCardSkeleton } from '../components/Skeleton'
-import toast from 'react-hot-toast'
-import { useAuth } from '../context/AuthContext'
-import { useNavigate } from 'react-router-dom'
 import GuestCheckoutModal from '../components/GuestCheckoutModal'
 
-const loadRazorpay = () =>
-  new Promise((resolve) => {
-    if (window.Razorpay) return resolve(true)
-    const script = document.createElement('script')
-    script.src = 'https://checkout.razorpay.com/v1/checkout.js'
-    script.onload = () => resolve(true)
-    script.onerror = () => resolve(false)
-    document.body.appendChild(script)
-  })
+function cachedProducts() {
+  try {
+    const list = JSON.parse(localStorage.getItem('cached_products'))
+    if (Array.isArray(list)) return list
+  } catch {}
+  return []
+}
 
-const Home = () => {
+export default function Home() {
   const { user } = useAuth()
   const navigate = useNavigate()
-  const [products, setProducts] = useState(() => {
-    try {
-      const cached = localStorage.getItem('cached_products')
-      return cached ? JSON.parse(cached) : []
-    } catch {
-      return []
-    }
-  })
-  const [loading, setLoading] = useState(() => {
-    try {
-      const cached = localStorage.getItem('cached_products')
-      return !cached || JSON.parse(cached).length === 0
-    } catch {
-      return true
-    }
-  })
-  const [isWakingUp, setIsWakingUp] = useState(false)
+  const [params, setParams] = useSearchParams()
+  const search = params.get('q') || ''
+  const filter = params.get('show') || 'All'
+  const [products, setProducts] = useState(cachedProducts)
+  const [status, setStatus] = useState('loading')
+  const [attempt, setAttempt] = useState(0)
   const [purchasing, setPurchasing] = useState(null)
-  const [search, setSearch] = useState('')
-  const [modalProduct, setModalProduct] = useState(null)
+  const [modal, setModal] = useState(null)
 
   useEffect(() => {
-    let wakeTimer = null
-    if (loading) {
-      wakeTimer = setTimeout(() => {
-        setIsWakingUp(true)
-      }, 3500)
-    }
-
-    api
-      .get('/products')
-      .then((res) => {
-        if (res.data?.products) {
-          setProducts(res.data.products)
-          try {
-            localStorage.setItem('cached_products', JSON.stringify(res.data.products))
-          } catch (e) {
-            console.warn('Failed to cache products', e)
-          }
-        }
+    const controller = new AbortController()
+    setStatus('loading')
+    const timer = setTimeout(() => setStatus('slow'), 4500)
+    api.get('/products', { signal: controller.signal, timeout: 55000 })
+      .then(({ data }) => {
+        if (!Array.isArray(data.products)) throw new Error()
+        setProducts(data.products)
+        setStatus('ready')
+        try { localStorage.setItem('cached_products', JSON.stringify(data.products)) } catch {}
       })
-      .catch(() => {
-        if (!products.length) {
-          toast.error('Failed to load products')
-        }
-      })
-      .finally(() => {
-        setLoading(false)
-        setIsWakingUp(false)
-        if (wakeTimer) clearTimeout(wakeTimer)
-      })
+      .catch(() => { if (!controller.signal.aborted) setStatus('error') })
+      .finally(() => clearTimeout(timer))
+    return () => { clearTimeout(timer); controller.abort() }
+  }, [attempt])
 
-    return () => {
-      if (wakeTimer) clearTimeout(wakeTimer)
-    }
-  }, [])
-
-  const handleBuy = (product) => {
-    if (user) {
-      processBuy(product, { guestName: user.name, guestEmail: user.email })
-    } else {
-      setModalProduct(product)
-    }
-  }
-
-  const processBuy = async (product, { guestName, guestEmail }) => {
-    setModalProduct(null)
+  async function buy(product, details) {
+    if (!user && !details && !pendingPayment(product._id)) return setModal(product)
+    setModal(null)
     setPurchasing(product._id)
-    try {
-      const res = await api.post('/payment/create-order', { productId: product._id, guestName, guestEmail })
-      if (res.data.free) {
-        const token = res.data.downloadToken
-        if (token) {
-          localStorage.setItem(`dl_token_${product._id}`, token)
-        }
-        toast.success('🎉 Free product unlocked!')
-        navigate(`/product/${product._id}`)
-        return
-      }
-      const loaded = await loadRazorpay()
-      if (!loaded) return toast.error('Failed to load Razorpay.')
-      const options = {
-        key: res.data.keyId,
-        amount: res.data.amount,
-        currency: res.data.currency,
-        name: 'HelpDost',
-        description: res.data.productName,
-        order_id: res.data.orderId,
-        handler: async (response) => {
-          try {
-            const verifyRes = await api.post('/payment/verify', {
-              ...response,
-              productId: product._id,
-              guestName,
-              guestEmail,
-            })
-            const token = verifyRes.data.downloadToken
-            localStorage.setItem(`dl_token_${product._id}`, token)
-            toast.success('🎉 Payment successful!')
-            navigate(`/product/${product._id}`)
-          } catch (err) {
-            toast.error(err.response?.data?.message || 'Payment verification failed.')
-          }
-        },
-        prefill: { name: guestName, email: guestEmail },
-        theme: { color: '#6470f3' },
-        modal: { ondismiss: () => toast('Payment cancelled.', { icon: '⚠️' }) },
-      }
-      new window.Razorpay(options).open()
-    } catch (err) {
-      toast.error(err.response?.data?.message || 'Could not initiate payment.')
-    } finally {
-      setPurchasing(null)
-    }
+    const token = await checkout(product, details || { guestName: user?.name, guestEmail: user?.email }, user)
+    setPurchasing(null)
+    if (token) navigate('/product/' + product._id)
   }
 
-  const filtered = products.filter(
-    (p) =>
-      p.title.toLowerCase().includes(search.toLowerCase()) ||
-      p.description.toLowerCase().includes(search.toLowerCase())
-  )
+  const filtered = products.filter(p => {
+    const free = p.isFree || !p.price
+    const matches = filter === 'All' || (filter === 'Free' && free) ||
+      (filter === 'Paid' && !free) || (filter === 'My PDFs' && (guestToken(p._id) || pendingPayment(p._id)))
+    return matches && (p.title + ' ' + p.description).toLowerCase().includes(search.trim().toLowerCase())
+  })
+  const loading = !products.length && ['loading', 'slow'].includes(status)
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
-      {modalProduct && (
-        <GuestCheckoutModal
-          product={modalProduct}
-          onConfirm={(info) => processBuy(modalProduct, info)}
-          onClose={() => setModalProduct(null)}
-        />
-      )}
-      {/* Hero */}
-      <div className="text-center mb-14 animate-fade-in">
-        <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-brand-900/50 border border-brand-700/40 text-brand-300 text-sm font-medium mb-5">
-          <span className="w-2 h-2 rounded-full bg-brand-400 animate-pulse-slow" />
-          Premium Study Material
-        </div>
-        <h1 className="text-4xl sm:text-5xl lg:text-6xl font-bold text-white mb-4 leading-tight">
-          Master Any Subject{' '}
-          <span className="bg-gradient-to-r from-brand-400 to-purple-400 bg-clip-text text-transparent">
-            Faster
-          </span>
-        </h1>
-        <p className="text-white/50 text-lg max-w-xl mx-auto mb-8">
-          Expertly crafted notes and ebooks. Buy once, download forever. Study smarter.
-        </p>
-
-        {/* Search */}
-        <div className="max-w-md mx-auto relative">
-          <svg
-            className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-white/30"
-            fill="none"
-            stroke="currentColor"
-            viewBox="0 0 24 24"
-          >
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-          </svg>
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search notes, ebooks..."
-            className="input-field pl-12"
-          />
-        </div>
-      </div>
-
-      {/* Stats bar */}
-      <div className="grid grid-cols-3 gap-4 mb-12">
-        {[
-          { label: 'Products', value: products.length },
-          { label: 'Students', value: '500+' },
-          { label: 'Satisfaction', value: '98%' },
-        ].map((s) => (
-          <div key={s.label} className="glass-card p-4 text-center">
-            <div className="text-2xl font-bold text-white">{s.value}</div>
-            <div className="text-white/40 text-sm">{s.label}</div>
-          </div>
-        ))}
-      </div>
-
-      {/* Products grid */}
-      {loading ? (
-        <div className="space-y-6">
-          {isWakingUp && (
-            <div className="flex items-center justify-center gap-3 p-4 rounded-xl bg-brand-900/30 border border-brand-500/30 text-brand-200 text-sm animate-fade-in text-center max-w-lg mx-auto">
-              <span className="w-2.5 h-2.5 rounded-full bg-amber-400 animate-ping" />
-              <span>
-                Backend server is waking up... Ebooks will appear in a moment!
-              </span>
-            </div>
-          )}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-            {[...Array(6)].map((_, i) => <ProductCardSkeleton key={i} />)}
-          </div>
-        </div>
-      ) : filtered.length === 0 ? (
-        <div className="text-center py-20">
-          <svg className="w-16 h-16 text-white/20 mx-auto mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1} d="M9.172 16.172a4 4 0 015.656 0M9 10h.01M15 10h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-          </svg>
-          <p className="text-white/40 text-lg">No products found{search ? ` for "${search}"` : ''}.</p>
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-          {filtered.map((product) => (
-            <ProductCard
-              key={product._id}
-              product={product}
-              onBuy={handleBuy}
-              purchasing={purchasing}
-            />
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-10">
+      {modal && <GuestCheckoutModal product={modal} onConfirm={info => buy(modal, info)} onClose={() => setModal(null)} />}
+      <section className="relative isolate overflow-hidden rounded-3xl border border-indigo-300/20 bg-gradient-to-br from-[#303879] via-[#252958] to-[#191a38] p-6 sm:p-10 lg:px-14">
+        <svg aria-hidden="true" viewBox="0 0 360 260" className="hidden lg:block absolute right-[4%] top-1/2 -translate-y-1/2 w-[32%] -z-10">
+          <circle cx="180" cy="130" r="126" fill="#989aff" opacity=".13"/>
+          <circle cx="180" cy="130" r="108" stroke="#b7baff" strokeDasharray="3 8" fill="none"/>
+          {['#a295ff','#67dfc8','#ffbd75'].map((color,i) => (
+            <g key={color} transform={`translate(${i===1?85:68} ${155-i*49}) rotate(${i===1?5:-7} 100 28)`}>
+              <rect width="207" height="55" rx="10" fill="#111331" y="6"/>
+              <rect width="207" height="55" rx="10" fill={color}/>
+              <path d="M22 0v55m10 0V0m144 0v55" stroke="#151638" opacity=".35" strokeWidth="4"/>
+              <rect x="54" y="15" width="97" height="25" rx="5" fill="#fff" opacity=".75"/>
+              <path d="M72 28h60" stroke="#252958" strokeWidth="4" strokeLinecap="round"/>
+            </g>
           ))}
+          <path fill="#ffdc94" d="M42 54l5 17 17 5-17 5-5 17-5-17-17-5 17-5zm258 110 4 12 12 4-12 4-4 12-4-12-12-4 12-4z"/>
+        </svg>
+        <p className="text-xs font-bold tracking-[.2em] text-teal-200 mb-3">HELPDOST LIBRARY</p>
+        <h1 className="text-3xl sm:text-5xl font-bold tracking-tight">Study notes &amp; ebooks</h1>
+        <p className="text-indigo-100 mt-3 mb-6">Find a topic, download the PDF and study offline.</p>
+        <label className="flex items-center bg-white text-slate-900 max-w-xl rounded-xl px-4 gap-3">
+          <svg width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M13 13l6 6"/></svg>
+          <input type="search" aria-label="Search the library" placeholder="Search by title or topic" className="min-w-0 flex-1 py-3.5 placeholder-slate-500" value={search}
+            onChange={e => setParams({ q: e.target.value, show: filter }, { replace: true })}/>
+        </label>
+        <p className="text-sm text-indigo-100 mt-4">No sign-up needed · One-time payments via Razorpay</p>
+      </section>
+      <div className="flex flex-wrap gap-3 justify-between items-center mt-8 mb-5">
+        <h2 className="font-semibold text-xl" aria-live="polite">Browse PDFs {products.length > 0 && <span className="text-white/60 ml-1">{filtered.length}</span>}</h2>
+        <div className="flex flex-wrap gap-1">
+          {['All','Free','Paid','My PDFs'].map(label => <button key={label} aria-pressed={filter === label}
+            onClick={() => setParams({ show: label, q: search }, { replace: true })}
+            className="rounded-full px-3 sm:px-5 py-2.5 text-sm font-medium text-white/75 hover:bg-white/10 aria-pressed:bg-brand-600 aria-pressed:text-white">{label}</button>)}
         </div>
-      )}
+      </div>
+      {filter === 'My PDFs' && <p className="text-white/70 mb-4">Guest purchases saved in this browser, including payments awaiting confirmation.</p>}
+      {status === 'slow' && <p role="status" className="mb-4">Refreshing the library. This may take a moment…</p>}
+      {status === 'error' && <p role="alert" className="mb-4 text-amber-200">{products.length ? 'Showing saved results. Prices may have changed.' : 'Could not load the library.'}
+        <button className="underline ml-3" onClick={() => setAttempt(n => n + 1)}>Retry</button></p>}
+      <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-6">
+        {loading ? [1,2,3].map(i => <ProductCardSkeleton key={i}/>) : filtered.map((product,i) =>
+          <ProductCard key={product._id} product={product} priority={i === 0} onBuy={buy} purchasing={purchasing}/>)}
+      </div>
+      {!loading && !filtered.length && status !== 'error' && <div className="text-center py-12 text-white/70">
+        {products.length ? 'No matching PDFs.' : 'No PDFs available yet.'}
+        {!!products.length && <button className="ml-3 underline" onClick={() => setParams({})}>Show all</button>}
+      </div>}
     </div>
   )
 }
-
-export default Home

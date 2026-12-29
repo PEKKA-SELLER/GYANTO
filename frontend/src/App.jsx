@@ -1,4 +1,4 @@
-import { BrowserRouter, Routes, Route } from 'react-router-dom'
+import { BrowserRouter, Routes, Route, useParams, Navigate } from 'react-router-dom'
 import { Toaster } from 'react-hot-toast'
 import { AuthProvider } from './context/AuthContext'
 import Navbar from './components/Navbar'
@@ -6,9 +6,15 @@ import AdminRoute from './components/AdminRoute'
 
 // Pages
 import Home from './pages/Home'
-import Login from './pages/Login'
+import { lazy, Suspense } from 'react'
 import ProductDetail from './pages/ProductDetail'
-import AdminPanel from './pages/AdminPanel'
+const Login = lazy(() => import('./pages/Login'))
+const AdminPanel = lazy(() => import('./pages/AdminPanel'))
+
+function ProductPage() {
+  const { id } = useParams()
+  return <ProductDetail key={id} />
+}
 
 function App() {
   return (
@@ -17,10 +23,11 @@ function App() {
         <div className="min-h-screen flex flex-col">
           <Navbar />
           <main className="flex-1">
+            <Suspense fallback={<p className="text-center py-8">Loading…</p>}>
             <Routes>
               {/* ── Public Routes (No Login Required) ── */}
               <Route path="/" element={<Home />} />
-              <Route path="/product/:id" element={<ProductDetail />} />
+              <Route path="/product/:id" element={<ProductPage />} />
 
               {/* ── Admin Only Routes ── */}
               {/* /login is only for admin to sign in */}
@@ -33,12 +40,14 @@ function App() {
                   </AdminRoute>
                 }
               />
+              <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
+            </Suspense>
           </main>
 
           {/* Footer */}
           <footer className="border-t border-white/5 py-6 mt-12">
-            <div className="max-w-7xl mx-auto px-4 text-center text-white/20 text-sm">
+            <div className="max-w-7xl mx-auto px-4 text-center text-white/60 text-sm">
               © {new Date().getFullYear()} HelpDost. All rights reserved.
             </div>
           </footer>

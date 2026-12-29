@@ -8,7 +8,11 @@ const Purchase = require('../models/Purchase');
 const downloadPdf = async (req, res) => {
   try {
     const { productId } = req.params;
-    const { token } = req.query;
+    const token = req.get('X-Download-Token') || req.query.token;
+    if (token !== undefined && (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token))) {
+      return res.status(403).json({ success: false, message: 'Invalid download token.' });
+    }
+    res.set('Cache-Control', 'private, no-store');
 
     const product = await Product.findById(productId);
     if (!product) {
@@ -36,38 +40,26 @@ const downloadPdf = async (req, res) => {
       return res.status(404).json({ success: false, message: 'PDF file not found.' });
     }
 
-    // Stream the file directly through the backend so the browser downloads it with exact filename & headers
-    const https = require('https');
-    const http = require('http');
-
-    const cleanFilename = `${(product.title || 'ebook').replace(/[^a-zA-Z0-9_\-\s]/g, '').trim().replace(/\s+/g, '_')}.pdf`;
-    
-    res.setHeader('Content-Disposition', `attachment; filename="${cleanFilename}"`);
-    res.setHeader('Content-Type', 'application/pdf');
-
-    const client = product.pdfFile.startsWith('https') ? https : http;
-    client.get(product.pdfFile, (streamRes) => {
-      // If Cloudinary redirected or failed
-      if (streamRes.statusCode >= 300 && streamRes.statusCode < 400 && streamRes.headers.location) {
-        const redirectClient = streamRes.headers.location.startsWith('https') ? https : http;
-        redirectClient.get(streamRes.headers.location, (finalRes) => {
-          finalRes.pipe(res);
-        }).on('error', () => {
-          if (!res.headersSent) res.redirect(product.pdfFile);
-        });
-        return;
+    const filename = (product.title || 'ebook') + '.pdf';
+    if (/^\/uploads\/pdfs\/[\w.-]+\.pdf$/.test(product.pdfFile)) {
+      const file = path.join(__dirname, '..', product.pdfFile);
+      if (fs.existsSync(file)) return res.download(file, filename);
+    }
+    const failed = () => {
+      if (res.headersSent) return res.destroy();
+      res.status(502).json({ success: false, message: 'PDF unavailable. Please retry.' });
+    };
+    if (!product.pdfFile.startsWith('https://res.cloudinary.com/')) return failed();
+    const request = require('https').get(product.pdfFile, upstream => {
+      if (upstream.statusCode !== 200) {
+        upstream.resume();
+        return failed();
       }
-
-      if (streamRes.statusCode !== 200) {
-        // Fallback to direct redirect if status not 200
-        return res.redirect(product.pdfFile);
-      }
-
-      streamRes.pipe(res);
-    }).on('error', (err) => {
-      console.error('Stream error:', err);
-      if (!res.headersSent) res.redirect(product.pdfFile);
+      res.attachment(filename);
+      require('stream').pipeline(upstream, res, () => {});
     });
+    request.setTimeout(30000, () => request.destroy(new Error('Timeout')));
+    request.on('error', failed);
   } catch (error) {
     console.error('Download error:', error);
     if (!res.headersSent) {

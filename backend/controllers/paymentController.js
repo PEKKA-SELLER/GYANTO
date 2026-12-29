@@ -15,8 +15,11 @@ const createOrder = async (req, res) => {
     const { productId, guestEmail, guestName } = req.body;
     const isGuest = !req.user;
 
-    if (isGuest && (!guestEmail || !guestName)) {
-      return res.status(400).json({ success: false, message: 'Name and email are required.' });
+    if (typeof productId !== 'string' || !/^[a-f0-9]{24}$/.test(productId) ||
+        (isGuest && (typeof guestEmail !== 'string' || guestEmail.length > 254 ||
+          !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(guestEmail) ||
+          typeof guestName !== 'string' || !guestName.trim() || guestName.length > 100))) {
+      return res.status(400).json({ success: false, message: 'Check the product, name and email address.' });
     }
 
     const product = await Product.findById(productId);
@@ -45,13 +48,13 @@ const createOrder = async (req, res) => {
     }
 
     const order = await razorpay.orders.create({
-      amount: product.price * 100,
+      amount: Math.round(product.price * 100),
       currency: 'INR',
-      receipt: `receipt_${productId}_${Date.now()}`,
+      receipt: crypto.randomUUID(),
       notes: {
         productId: productId.toString(),
-        guestEmail: guestEmail || '',
-        guestName: guestName || '',
+        guestEmail: isGuest ? guestEmail : '',
+        guestName: isGuest ? guestName : '',
         userId: req.user ? req.user._id.toString() : '',
       },
     });
@@ -65,7 +68,7 @@ const createOrder = async (req, res) => {
       productName: product.title,
     });
   } catch (error) {
-    console.error('Create order error:', error);
+    console.error('Create order error:', error.statusCode || error.name);
     res.status(500).json({ success: false, message: 'Could not create payment order.' });
   }
 };
@@ -74,47 +77,49 @@ const createOrder = async (req, res) => {
 // @access  Public (guest or logged-in)
 const verifyPayment = async (req, res) => {
   try {
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature, productId, guestEmail, guestName } = req.body;
-
-    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature || !productId) {
-      return res.status(400).json({ success: false, message: 'Missing payment fields.' });
+    const { razorpay_order_id: orderId, razorpay_payment_id: paymentId,
+      razorpay_signature: signature, productId } = req.body;
+    if (![orderId, paymentId, signature, productId].every(value => typeof value === 'string') ||
+        !/^order_[a-zA-Z0-9]+$/.test(orderId) || !/^pay_[a-zA-Z0-9]+$/.test(paymentId) ||
+        !/^[a-f0-9]{64}$/.test(signature) || !/^[a-f0-9]{24}$/.test(productId)) {
+      return res.status(400).json({ success: false, message: 'Invalid payment fields.' });
     }
 
-    const body = `${razorpay_order_id}|${razorpay_payment_id}`;
-    const expectedSignature = crypto
-      .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
-      .update(body)
-      .digest('hex');
-
-    if (expectedSignature !== razorpay_signature) {
+    const expected = crypto.createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+      .update(orderId + '|' + paymentId).digest();
+    if (!crypto.timingSafeEqual(expected, Buffer.from(signature, 'hex'))) {
       return res.status(400).json({ success: false, message: 'Invalid payment signature.' });
     }
 
-    const product = await Product.findById(productId);
-    if (!product) return res.status(404).json({ success: false, message: 'Product not found.' });
+    // The order records the price and buyer at checkout, even if the catalog changes.
+    const [order, payment] = await Promise.all([
+      razorpay.orders.fetch(orderId), razorpay.payments.fetch(paymentId),
+    ]);
+    const notes = order.notes || {};
+    if (order.id !== orderId || notes.productId !== productId ||
+        (notes.userId || '') !== (req.user?._id.toString() || '') ||
+        payment.id !== paymentId || payment.order_id !== orderId ||
+        order.currency !== 'INR' || payment.currency !== 'INR' ||
+        !(Number(order.amount) > 0) || Number(payment.amount) !== Number(order.amount)) {
+      return res.status(400).json({ success: false, message: 'Payment details do not match the order.' });
+    }
+    if (payment.status !== 'captured') {
+      return res.status(409).json({ success: false, message: 'Payment not confirmed yet.' });
+    }
 
-    const isGuest = !req.user;
-    const downloadToken = crypto.randomBytes(32).toString('hex');
-
-    const purchaseData = {
-      product: productId,
-      razorpayOrderId: razorpay_order_id,
-      razorpayPaymentId: razorpay_payment_id,
-      amount: product.price,
-      status: 'completed',
-      downloadToken,
-      ...(isGuest ? { guestEmail, guestName } : { user: req.user._id }),
-    };
-
-    let purchase;
-    if (!isGuest) {
-      purchase = await Purchase.findOneAndUpdate(
-        { user: req.user._id, product: productId },
-        purchaseData,
-        { upsert: true, new: true }
-      );
-    } else {
-      purchase = await Purchase.create(purchaseData);
+    const purchase = await Purchase.findOneAndUpdate(
+      { razorpayOrderId: orderId },
+      { $setOnInsert: {
+        product: productId, razorpayPaymentId: paymentId,
+        amount: Number(order.amount) / 100, status: 'completed',
+        downloadToken: crypto.randomBytes(32).toString('hex'),
+        ...(req.user ? { user: req.user._id } : { guestEmail: notes.guestEmail, guestName: notes.guestName }),
+      } },
+      { upsert: true, new: true }
+    );
+    if (purchase.status !== 'completed' || purchase.product.toString() !== productId ||
+        purchase.razorpayPaymentId !== paymentId) {
+      return res.status(409).json({ success: false, message: 'Order already processed.' });
     }
 
     res.status(200).json({
@@ -123,7 +128,7 @@ const verifyPayment = async (req, res) => {
       downloadToken: purchase.downloadToken,
     });
   } catch (error) {
-    console.error('Verify payment error:', error);
+    console.error('Verify payment error:', error.statusCode || error.name);
     res.status(500).json({ success: false, message: 'Server error during verification.' });
   }
 };

@@ -6,6 +6,7 @@ const User = require('../models/User');
 const Product = require('../models/Product');
 
 const seed = async () => {
+  if (process.env.NODE_ENV === 'production') throw new Error('Demo seed disabled in production');
   await connectDB();
 
   // Clear existing
@@ -59,7 +60,6 @@ const seed = async () => {
 
   console.log('\n🎉 Seed complete!');
   console.log(`   Admin email:    ${process.env.ADMIN_EMAIL}`);
-  console.log(`   Admin password: ${process.env.ADMIN_PASSWORD}`);
   process.exit(0);
 };
 

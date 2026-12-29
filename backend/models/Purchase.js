@@ -36,6 +36,11 @@ const purchaseSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+purchaseSchema.index(
+  { razorpayOrderId: 1 },
+  { unique: true, partialFilterExpression: { razorpayOrderId: { $type: 'string' } } }
+);
+
 // Prevent duplicate purchases for logged-in users only
 purchaseSchema.index(
   { user: 1, product: 1 },

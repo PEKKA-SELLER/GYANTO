@@ -11,7 +11,7 @@
 | Database | MongoDB (Mongoose) |
 | Auth | JWT (httpOnly cookie + localStorage fallback) |
 | Payments | Razorpay (test mode) |
-| File Storage | Local `/uploads` folder |
+| File Storage | Cloudinary for uploads, local files for demo data |
 
 ---
 
@@ -29,7 +29,7 @@ cd backend
 cp .env.example .env
 # Edit .env — fill in your Razorpay test keys
 npm install
-npm run seed        # Creates admin user + sample products
+npm run seed        # Optional demo only. Deletes existing users and products.
 npm run dev         # Starts on http://localhost:5000
 ```
 
@@ -41,11 +41,14 @@ npm install
 npm run dev         # Starts on http://localhost:5173
 ```
 
-### 4. Default Admin Credentials
-| Field | Value |
-|---|---|
-| Email | admin@helpdost.com |
-| Password | Admin@123 |
+### 4. Deployment checks
+
+- Configure ADMIN_EMAIL, ADMIN_NAME and a unique ADMIN_PASSWORD before creating the admin. Rotate any previously shared credentials.
+- Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET. Test PDF delivery with an authenticated upload. Migrate older public PDFs separately and retire the old URLs after verifying downloads.
+- Verify the unique partial index on purchases.razorpayOrderId exists before taking payments. Resolve any duplicate historical order IDs first, preserving buyer access.
+- Use Razorpay test mode to confirm captured payments and retry verification. Run `node --test backend/payment.test.js` for offline controller tests.
+- Set VITE_API_URL to the API root including /api when overriding the production endpoint. Development uses the Vite proxy.
+- Guest downloads are stored in the current browser. Keep the tab open for verification retries. Email delivery is not configured.
 
 ---
 
@@ -81,9 +84,9 @@ npm run dev         # Starts on http://localhost:5173
 | GET | `/api/auth/me` | Private | Get current user |
 | GET | `/api/products` | Public | List all products |
 | GET | `/api/products/:id` | Public | Product detail |
-| POST | `/api/payment/create-order` | Private | Create Razorpay order |
-| POST | `/api/payment/verify` | Private | Verify & record purchase |
-| GET | `/api/download/:productId` | Private | Stream PDF securely |
+| POST | `/api/payment/create-order` | Guest or account | Create Razorpay order |
+| POST | `/api/payment/verify` | Guest or account | Verify & record purchase |
+| GET | `/api/download/:productId` | Depends on product | Stream PDF securely |
 | GET | `/api/download/purchases/my` | Private | My purchases |
 | GET | `/api/download/purchases/check/:id` | Private | Check if purchased |
 | GET | `/api/admin/products` | Admin | All products |
@@ -92,13 +95,9 @@ npm run dev         # Starts on http://localhost:5173
 
 ---
 
-## Security Design
+## Access and payments
 
-- **PDFs are never served as static files** — only through `/api/download/:id` which verifies JWT + Purchase record
-- **Cover images** are served as public static (not sensitive)
-- **Razorpay signature** is verified server-side using HMAC-SHA256 before creating any purchase record
-- **Password hashing**: bcryptjs with 12 rounds
-- **JWT**: httpOnly cookie (prevents XSS) + Authorization header fallback
+The API checks the payment signature, order metadata, amount, currency and capture status before granting access. Free PDFs are public. Paid downloads require a completed purchase linked to the account or a valid guest token in the X-Download-Token header. The browser also supports a localStorage fallback for authentication. Treat stored tokens as sensitive.
 
 ---
 

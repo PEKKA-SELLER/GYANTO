@@ -6,7 +6,7 @@ const Skeleton = ({ className }) => (
 // Product Card Skeleton
 export const ProductCardSkeleton = () => (
   <div className="glass-card overflow-hidden flex flex-col">
-    <Skeleton className="w-full aspect-[3/4] rounded-none" />
+    <Skeleton className="w-full h-52 rounded-none" />
     <div className="p-5 flex flex-col gap-3">
       <Skeleton className="h-5 w-3/4" />
       <Skeleton className="h-4 w-full" />
